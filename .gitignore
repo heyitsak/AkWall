@@ -1,0 +1,12 @@
+build/
+dist/
+*.exe
+*.dll
+*.res
+*.o
+*.obj
+*.pdb
+*.log
+config.ini
+.vscode/
+.vs/
