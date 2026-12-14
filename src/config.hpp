@@ -68,19 +68,40 @@ inline int ParseIntClamped(const std::string& val, int minV, int maxV, int fallb
     }
 }
 
-inline bool IsSupportedVideoExt(const std::wstring& filename) {
+inline std::wstring GetLowerExt(const std::wstring& filename) {
     const size_t dot = filename.find_last_of(L'.');
-    if (dot == std::wstring::npos) return false;
+    const size_t slash = filename.find_last_of(L"\\/");
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return L"";
     std::wstring ext = filename.substr(dot);
     for (wchar_t& ch : ext) {
         if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + 32);
     }
-    return ext == L".mp4" || ext == L".mkv" || ext == L".webm" || ext == L".mov" || ext == L".m4v";
+    return ext;
+}
+
+inline bool IsAkwExt(const std::wstring& filename) {
+    return GetLowerExt(filename) == L".akw";
+}
+
+inline bool IsSupportedVideoExt(const std::wstring& filename) {
+    const std::wstring ext = GetLowerExt(filename);
+    return ext == L".akw" || ext == L".mp4" || ext == L".mkv" || ext == L".webm" || ext == L".mov" || ext == L".m4v";
+}
+
+inline std::wstring CompanionAkwPath(const std::wstring& path) {
+    if (path.empty() || IsAkwExt(path)) return path;
+    const size_t dot = path.find_last_of(L'.');
+    const size_t slash = path.find_last_of(L"\\/");
+    if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) {
+        return path.substr(0, dot) + L".akw";
+    }
+    return path + L".akw";
 }
 
 inline std::vector<std::wstring> ScanVideoFilesInDir(const std::wstring& dirPath) {
-    std::vector<std::wstring> files;
-    if (dirPath.empty()) return files;
+    std::vector<std::wstring> akwFiles;
+    std::vector<std::wstring> rawVideos;
+    if (dirPath.empty()) return akwFiles;
     std::wstring pattern = dirPath;
     if (pattern.back() != L'\\' && pattern.back() != L'/') pattern += L'\\';
     std::wstring baseDir = pattern;
@@ -88,24 +109,43 @@ inline std::vector<std::wstring> ScanVideoFilesInDir(const std::wstring& dirPath
 
     WIN32_FIND_DATAW fd{};
     HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return files;
+    if (hFind == INVALID_HANDLE_VALUE) return akwFiles;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && IsSupportedVideoExt(fd.cFileName)) {
-            files.push_back(baseDir + fd.cFileName);
+            const std::wstring full = baseDir + fd.cFileName;
+            if (IsAkwExt(full)) akwFiles.push_back(full);
+            else rawVideos.push_back(full);
         }
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
-    std::sort(files.begin(), files.end());
-    return files;
+
+    std::sort(akwFiles.begin(), akwFiles.end());
+    std::sort(rawVideos.begin(), rawVideos.end());
+
+    // Keep .akw files first and hide duplicate .mp4 when companion .akw exists.
+    std::vector<std::wstring> result = akwFiles;
+    for (const auto& mp4 : rawVideos) {
+        const std::wstring comp = CompanionAkwPath(mp4);
+        bool hasAkw = false;
+        for (const auto& akw : akwFiles) {
+            if (_wcsicmp(akw.c_str(), comp.c_str()) == 0) { hasAkw = true; break; }
+        }
+        if (!hasAkw) result.push_back(mp4);
+    }
+    return result;
 }
 
 inline std::wstring FindDefaultWallpaperVideo() {
-    const wchar_t* preferred = L"C:\\Ak's folder\\Wallpaper\\purple-red-gaze-moewalls-com.mp4";
-    if (GetFileAttributesW(preferred) != INVALID_FILE_ATTRIBUTES) {
-        return preferred;
+    const wchar_t* preferredAkw = L"C:\\Ak's folder\\Wallpaper\\purple-red-gaze-moewalls-com.akw";
+    if (GetFileAttributesW(preferredAkw) != INVALID_FILE_ATTRIBUTES) {
+        return preferredAkw;
     }
     auto list = ScanVideoFilesInDir(L"C:\\Ak's folder\\Wallpaper");
     if (!list.empty()) return list.front();
+    const wchar_t* preferredMp4 = L"C:\\Ak's folder\\Wallpaper\\purple-red-gaze-moewalls-com.mp4";
+    if (GetFileAttributesW(preferredMp4) != INVALID_FILE_ATTRIBUTES) {
+        return preferredMp4;
+    }
     return L"";
 }
 
