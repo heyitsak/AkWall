@@ -1,19 +1,20 @@
 # AkWall (Alpha)
 
-**AkWall** is an ultra-lightweight native C++20 live video wallpaper engine for Windows 11 using **Direct3D 11 + DXGI Flip SwapChain + Windows Media Foundation (`IMFMediaEngine`)** — built with zero `.NET`, zero `WebView2`, zero `CEF`, and zero external video binaries (`mpv`).
+**AkWall** is a native C++20 encrypted live wallpaper engine for Windows 11 powered by a custom **`AKW1` motion-block codec + ChaCha20 streaming container** and a minimal **Direct3D 11 (`DXGI_SWAP_EFFECT_FLIP_DISCARD`)** renderer — with **zero Media Foundation runtime**, zero `WebView2`, zero `CEF`, zero `.NET`, and zero external video binaries (`mpv`).
 
 ## Why AkWall?
-Multi-runtime live wallpaper apps spin up Chromium/CEF/WebView2/.NET/ONNX hosts that consume hundreds of MB to gigabytes of RAM on an 8 GB laptop. **AkWall** decodes H.264/HEVC/VP9 MP4 loops directly via GPU `D3D11VA` into a DXGI swap chain hosted behind Windows 11 desktop icons (`Progman -> SHELLDLL_DefView`), automatically pausing and trimming working set when windows cover the desktop.
+Even hardware-accelerated `IMFMediaEngine` players map heavy OS media pipelines (`Windows.Media.dll`, `MFMediaEngine.dll`, `mfcore.dll`, `igd11dxva64.dll`) and reference-frame heaps (~139–250 MB Private RAM). **AkWall v0.2.0-alpha** replaces Media Foundation at runtime completely with an exclusive encrypted **`.akw`** binary format and precompiled D3D11 NV12 shaders (`1.9 KB` bytecode):
 
-## Alpha Features (`v0.1.0-alpha`)
-- **Zero-Copy Hardware Decode (`IMFMediaEngine` + `IMFDXGIDeviceManager`)**: Direct GPU texture transfer (`DXGI_SWAP_EFFECT_FLIP_DISCARD`), force-muted (`MF_MEDIA_ENGINE_FORCEMUTE`) with zero audio session overhead.
-- **Windows 11 Raised Desktop Support (`24H2+/26H2`)**: Places D3D11 host cleanly behind `SHELLDLL_DefView` (with classic Win10 `WorkerW` fallback) so desktop icons stay crisp and clickable and `AkBar` Clear/Blur taskbars see live video behind them.
-- **Smart Auto-Pause & RAM Trim**: Uses `SetWinEventHook` + `GUID_CONSOLE_DISPLAY_STATE` to pause playback cleanly and trim working set whenever maximized/fullscreen windows cover the desktop or display sleeps.
-- **30 FPS Eco / 60 FPS Smooth**, quick playlist switcher, native file picker, and hot-reloading `config.ini`.
+- **~35.6 MB Private RAM (~19.5–20.5 MB active Working Set)** during 1080p60 playback (**~4× less committed memory** than `v0.1.0-alpha`)
+- **~0.5 MB Working Set** when auto-paused behind maximized windows
+- **Smaller `.akw` files than source `.mp4`s** (strips audio + compresses 16×16 motion-compensated 4×4 WHT blocks via native Win32 `XPRESS_HUFF`)
+- **Streaming `ChaCha20` encryption + `HMAC-SHA256` verification**: decrypts only one packet (~4–26 KB) per frame inside `AkWall.exe`; VLC/Chrome/media players cannot read `.akw`
 
-## Limitations (Alpha)
-- Plays video loops (`.mp4`, `.mkv`, `.webm`, `.mov`, `.m4v`) only — interactive HTML/WebGL wallpapers are intentionally excluded to avoid Chromium/CEF memory bloat.
-- Targets primary desktop display in `v0.1.0-alpha` (multi-monitor per-screen swap chains planned for beta).
+## Alpha Features (`v0.2.0-alpha`)
+- **Custom `AKW1` Codec & Engine (`AkWall.exe`)**: Double-buffered NV12 ring (`~6 MB`), integer 4×4 Walsh-Hadamard transform + 16×16 motion vectors, native `Decompress` (`cabinet.dll`), and embedded precompiled DXBC shaders with BT.709 color + cover-crop constant buffer.
+- **Encrypted Packer (`AkPack.exe`)**: Offline `.mp4`/`.mkv`/`.webm`/`.mov` → `.akw` converter (also triggered automatically in the background if you select a raw `.mp4` inside `AkWall`). Supports portable engine-locked keys (default) or Windows DPAPI machine/user locking (`--machine-lock`).
+- **Windows 11 Raised Desktop Support (`24H2+/26H2`)**: Places D3D11 flip swap chain cleanly behind `SHELLDLL_DefView` (with classic Win10 `WorkerW` fallback) so desktop icons stay crisp and `AkBar` Clear/Blur taskbars see live video behind them.
+- **Smart Auto-Pause & RAM Trim**: Pauses cleanly when maximized/fullscreen windows cover the desktop, display turns off, or battery saver engages (`timeBeginPeriod(1)` only while actively playing).
 
 ## Building (MinGW-w64 / WinLibs C++20)
 ```powershell
@@ -21,9 +22,16 @@ Multi-runtime live wallpaper apps spin up Chromium/CEF/WebView2/.NET/ONNX hosts 
 .\build\unit_tests.exe
 ```
 
-## CLI Usage
+## Packing & Usage
 ```powershell
-.\build\AkWall.exe --video "C:\path\to\loop.mp4" --fps 30
+# Convert an MP4/MKV loop once into encrypted .akw
+.\build\AkPack.exe "C:\path\to\loop.mp4" "C:\path\to\loop.akw" --q 12
+
+# Optional: lock .akw to this specific Windows user + PC via DPAPI
+.\build\AkPack.exe "C:\path\to\loop.mp4" --machine-lock
+
+# Run AkWall (loads .akw directly; auto-packs .mp4 on first select)
+.\build\AkWall.exe --video "C:\path\to\loop.akw" --fps 60
 .\build\AkWall.exe --pause
 .\build\AkWall.exe --resume
 .\build\AkWall.exe --quit

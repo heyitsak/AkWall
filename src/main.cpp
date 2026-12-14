@@ -1,4 +1,3 @@
-#include <initguid.h>
 #include "config.hpp"
 #include "desktop_host.hpp"
 #include "icon.hpp"
@@ -8,6 +7,7 @@
 #include <commdlg.h>
 #include <cstdio>
 #include <cwchar>
+#include <mmsystem.h>
 #include <psapi.h>
 #include <shellapi.h>
 #include <string>
@@ -19,7 +19,7 @@ namespace {
 constexpr UINT kTrayIconId       = 1;
 constexpr UINT kWmTrayCallback   = WM_APP + 1;
 constexpr UINT kWmCliReload      = WM_APP + 2;
-constexpr UINT kWmMediaEvent     = WM_APP + 3;
+constexpr UINT kWmPackComplete   = WM_APP + 3;
 constexpr UINT_PTR kTimerFrame   = 200;
 constexpr UINT_PTR kTimerVisChk  = 201;
 
@@ -67,9 +67,48 @@ struct AppState {
     bool desktopCovered = false;
     bool displayOff = false;
     bool effectivePaused = false;
+    bool timerPeriodActive = false;
+    bool packingInProgress = false;
+    std::wstring pendingMp4;
+    std::wstring pendingAkw;
 };
 
 AppState g_app;
+
+struct PackThreadArgs {
+    HWND notifyHwnd = nullptr;
+    std::wstring akPackExe;
+    std::wstring srcMp4;
+    std::wstring dstAkw;
+};
+
+DWORD WINAPI PackWorkerThread(LPVOID param) {
+    auto* args = static_cast<PackThreadArgs*>(param);
+    bool ok = false;
+    if (args) {
+        const std::wstring cmd = L"\"" + args->akPackExe + L"\" \"" + args->srcMp4 + L"\" \"" + args->dstAkw + L"\"";
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(args->akPackExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            DWORD code = 1;
+            GetExitCodeProcess(pi.hProcess, &code);
+            ok = (code == 0) && (GetFileAttributesW(args->dstAkw.c_str()) != INVALID_FILE_ATTRIBUTES);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
+            PostMessageW(args->notifyHwnd, kWmPackComplete, ok ? 1 : 0, 0);
+        }
+        delete args;
+    }
+    return 0;
+}
 
 void EnableDarkPopupMenus() {
     HMODULE ux = LoadLibraryW(L"uxtheme.dll");
@@ -84,12 +123,21 @@ void EnableDarkPopupMenus() {
     if (flushThemes) flushThemes();
 }
 
-double QueryOwnRamMb() {
+struct MemMb {
+    double priv = 0.0;
+    double ws   = 0.0;
+};
+
+MemMb QueryOwnRamMb() {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
     if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
-        return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+        return {
+            static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0),
+            static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0)
+        };
     }
-    return 0.0;
+    return {};
 }
 
 std::wstring FileBaseName(const std::wstring& path) {
@@ -99,18 +147,20 @@ std::wstring FileBaseName(const std::wstring& path) {
 }
 
 const wchar_t* StatusText() {
-    if (g_app.cfg.manualPaused) return L"Paused (Manual)";
-    if (g_app.effectivePaused)  return L"Paused (Auto-Saved RAM)";
-    if (!g_app.engine.IsReady()) return L"No Video Loaded";
-    return (g_app.cfg.targetFps == 60) ? L"Playing 60 FPS" : L"Playing 30 FPS (Eco)";
+    if (g_app.packingInProgress) return L"Encrypting to .akw...";
+    if (g_app.cfg.manualPaused)  return L"Paused (Manual)";
+    if (g_app.effectivePaused)   return L"Paused (Auto-Saved RAM)";
+    if (!g_app.engine.IsReady()) return L"No .akw Loaded";
+    return (g_app.cfg.targetFps == 60) ? L"AKW1 60 FPS (Smooth)" : L"AKW1 30 FPS (Eco)";
 }
 
 void UpdateTrayTooltip() {
-    const double ramMb = QueryOwnRamMb();
+    const MemMb mem = QueryOwnRamMb();
     swprintf_s(
         g_app.nid.szTip,
-        L"AkWall  |  %.1f MB RAM  |  %ls",
-        ramMb,
+        L"AkWall  |  %.1f MB Priv (%.1f MB WS)  |  %ls",
+        mem.priv,
+        mem.ws,
         StatusText());
     g_app.nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_app.nid);
@@ -120,8 +170,16 @@ void UpdateFrameTimer() {
     if (!g_app.mainHwnd) return;
     if (g_app.effectivePaused || !g_app.engine.IsReady()) {
         KillTimer(g_app.mainHwnd, kTimerFrame);
+        if (g_app.timerPeriodActive) {
+            timeEndPeriod(1);
+            g_app.timerPeriodActive = false;
+        }
     } else {
-        const UINT interval = (g_app.cfg.targetFps >= 60) ? 16 : 33;
+        if (!g_app.timerPeriodActive) {
+            timeBeginPeriod(1);
+            g_app.timerPeriodActive = true;
+        }
+        const UINT interval = (g_app.cfg.targetFps >= 60) ? 15 : 33;
         SetTimer(g_app.mainHwnd, kTimerFrame, interval, nullptr);
     }
 }
@@ -142,6 +200,7 @@ void EvaluatePlaybackState() {
         g_app.displayOff);
 
     g_app.effectivePaused = shouldPause;
+    g_app.engine.SetTargetFps(g_app.cfg.targetFps);
     g_app.engine.SetPaused(shouldPause);
     UpdateFrameTimer();
     UpdateTrayTooltip();
@@ -154,7 +213,29 @@ void ApplyLoadedVideoIfNeeded() {
             akwall::SaveConfigFile(g_app.configPath, g_app.cfg);
         }
     }
+
+    if (!g_app.cfg.wallpaperPath.empty() && !akwall::IsAkwExt(g_app.cfg.wallpaperPath)) {
+        const std::wstring compAkw = akwall::CompanionAkwPath(g_app.cfg.wallpaperPath);
+        if (GetFileAttributesW(compAkw.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            g_app.cfg.wallpaperPath = compAkw;
+            akwall::SaveConfigFile(g_app.configPath, g_app.cfg);
+        } else if (!g_app.packingInProgress &&
+                   GetFileAttributesW(g_app.cfg.wallpaperPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const std::wstring akPackExe = g_app.exeDir + L"\\AkPack.exe";
+            if (GetFileAttributesW(akPackExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                g_app.packingInProgress = true;
+                g_app.pendingMp4 = g_app.cfg.wallpaperPath;
+                g_app.pendingAkw = compAkw;
+                auto* args = new PackThreadArgs{ g_app.mainHwnd, akPackExe, g_app.pendingMp4, g_app.pendingAkw };
+                HANDLE th = CreateThread(nullptr, 0, PackWorkerThread, args, 0, nullptr);
+                if (th) CloseHandle(th);
+                else { delete args; g_app.packingInProgress = false; }
+            }
+        }
+    }
+
     if (!g_app.cfg.wallpaperPath.empty() &&
+        akwall::IsAkwExt(g_app.cfg.wallpaperPath) &&
         _wcsicmp(g_app.cfg.wallpaperPath.c_str(), g_app.engine.CurrentPath().c_str()) != 0) {
         g_app.engine.LoadVideo(g_app.cfg.wallpaperPath);
     }
@@ -225,7 +306,7 @@ void OpenVideoFilePicker(HWND owner) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"Video Wallpapers (*.mp4;*.mkv;*.webm;*.mov)\0*.mp4;*.mkv;*.webm;*.mov;*.m4v\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"AkWall Encrypted & Video (*.akw;*.mp4;*.mkv;*.webm;*.mov)\0*.akw;*.mp4;*.mkv;*.webm;*.mov;*.m4v\0AkWall Encrypted (*.akw)\0*.akw\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrInitialDir = L"C:\\Ak's folder\\Wallpaper";
@@ -242,9 +323,10 @@ void ShowContextMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     HMENU wallSub = CreatePopupMenu();
 
+    const MemMb mem = QueryOwnRamMb();
     wchar_t statusBuf[128]{};
-    swprintf_s(statusBuf, L"AkWall v0.1.0-alpha  •  %.1f MB RAM  (%ls)",
-               QueryOwnRamMb(), StatusText());
+    swprintf_s(statusBuf, L"AkWall v0.2.0-alpha  •  %.1f MB Priv (%.1f MB WS)  •  %ls",
+               mem.priv, mem.ws, StatusText());
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, statusBuf);
 
     std::wstring currentLabel = L"Active: " + FileBaseName(g_app.cfg.wallpaperPath);
@@ -368,10 +450,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ApplyLoadedVideoIfNeeded();
         return 0;
 
-    case kWmMediaEvent:
-        g_app.engine.OnMediaEngineEvent(static_cast<DWORD>(wp));
-        UpdateFrameTimer();
-        UpdateTrayTooltip();
+    case kWmPackComplete:
+        g_app.packingInProgress = false;
+        if (wp != 0 && !g_app.pendingAkw.empty()) {
+            g_app.cfg.wallpaperPath = g_app.pendingAkw;
+            akwall::SaveConfigFile(g_app.configPath, g_app.cfg);
+            g_app.engine.LoadVideo(g_app.cfg.wallpaperPath);
+        }
+        EvaluatePlaybackState();
         return 0;
 
     case WM_COMMAND:
@@ -412,6 +498,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(hwnd, kTimerFrame);
         KillTimer(hwnd, kTimerVisChk);
+        if (g_app.timerPeriodActive) {
+            timeEndPeriod(1);
+            g_app.timerPeriodActive = false;
+        }
         if (g_app.powerNotify) UnregisterPowerSettingNotification(g_app.powerNotify);
         if (g_app.displayNotify) UnregisterPowerSettingNotification(g_app.displayNotify);
         RemoveHooks();
@@ -532,7 +622,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     Shell_NotifyIconW(NIM_ADD, &g_app.nid);
 
     g_app.host.Init(hInst);
-    g_app.engine.Init(g_app.host.Hwnd(), g_app.host.Width(), g_app.host.Height(), g_app.mainHwnd, kWmMediaEvent);
+    g_app.engine.Init(g_app.host.Hwnd(), g_app.host.Width(), g_app.host.Height());
 
     g_app.powerNotify = RegisterPowerSettingNotification(
         g_app.mainHwnd, &kGuidPowerSavingStatus, DEVICE_NOTIFY_WINDOW_HANDLE);
