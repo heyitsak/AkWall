@@ -234,15 +234,15 @@ inline bool EncodeAkwFrame(
     if (!keyframe && (!refY || !refUV)) return false;
 
     const int mbW = W / 16, mbH = H / 16, numMb = mbW * mbH;
-    const int qEffective = keyframe ? std::max(6, baseQ - 3) : std::clamp(baseQ, 4, 48);
-    const int qUV = qEffective + 4;
-    const int qStepY = std::max(1, qEffective * 8);
-    const int qStepDC = std::max(1, (qEffective * 8) / 2);
-    const int qStepUV = std::max(1, qUV * 8);
+    const int qEffective = keyframe ? std::max(4, baseQ - 2) : std::clamp(baseQ, 4, 48);
+    const int qUV = qEffective;
+    const int qStepY = std::max(1, qEffective * 6);
+    const int qStepDC = std::max(1, qEffective * 3);
+    const int qStepUV = std::max(1, qUV * 6);
 
-    const uint32_t skipSad = static_cast<uint32_t>(qEffective * 18);
-    const uint32_t skipSubSad = static_cast<uint32_t>(qEffective * 6);
-    const uint32_t copySad = static_cast<uint32_t>(qEffective * 22);
+    const uint32_t skipSad = static_cast<uint32_t>(qEffective * 8);
+    const uint32_t skipSubSad = static_cast<uint32_t>(qEffective * 3);
+    const uint32_t copySad = static_cast<uint32_t>(qEffective * 10);
 
     ws.modes.assign((numMb + 3) / 4, 0);
     ws.mvs.clear();
@@ -266,7 +266,7 @@ inline bool EncodeAkwFrame(
             const int step = (zi == 0) ? qDC : qAC;
             const int val = wht[zi];
             const int sgn = (val < 0) ? -1 : 1;
-            const int q = (std::abs(val) + step / 3) / step;
+            const int q = (std::abs(val) + step / 4) / step;
             if (q > 0) {
                 qv[k] = static_cast<int16_t>(sgn * q);
                 dq[zi] = static_cast<int32_t>(qv[k]) * step;
@@ -495,10 +495,10 @@ inline bool DecodeAkwFrame(
     const uint8_t* cb = intraEnd;
     const uint8_t* cbEnd = pkt + pktLen;
 
-    const int qUV = qY + 4;
-    const int qStepY = std::max(1, qY * 8);
-    const int qStepDC = std::max(1, (qY * 8) / 2);
-    const int qStepUV = std::max(1, qUV * 8);
+    const int qUV = qY;
+    const int qStepY = std::max(1, qY * 6);
+    const int qStepDC = std::max(1, qY * 3);
+    const int qStepUV = std::max(1, qUV * 6);
 
     auto readI16 = [&](int16_t& out) noexcept -> bool {
         if (cb >= cbEnd) return false;

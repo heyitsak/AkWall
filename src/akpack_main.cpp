@@ -337,7 +337,7 @@ int wmain(int argc, wchar_t** argv) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION, MFSTARTUP_LITE);
 
-    int qualityQ = 12;
+    int qualityQ = 7;
     int fpsCap = 0;
     uint32_t kfInterval = 90;
     bool machineLock = false;
